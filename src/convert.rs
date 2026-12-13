@@ -1,11 +1,10 @@
-use anyhow::anyhow;
+mod html;
+
+use anyhow::Context;
 use comrak::Anchorizer;
-use html5ever::parse_document;
-use html5ever::tendril::TendrilSink;
-use markup5ever_rcdom::{NodeData, RcDom};
 use mdbook_renderer::RenderContext;
-use mdbook_renderer::book::BookItem;
 use mdbook_renderer::book::Chapter;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::fmt::Write;
@@ -30,54 +29,43 @@ pub enum EventType {
   Admonish(String, String),
 }
 
+fn book_language(ctx: &RenderContext) -> &str {
+  // mdBook accepts language tags like zh-CN, Typst expects the ISO language code.
+  ctx
+    .config
+    .book
+    .language
+    .as_deref()
+    .and_then(|tag| tag.split(['-', '_']).next())
+    .filter(|s| (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    .unwrap_or("en")
+}
+
 pub fn convert_typst(
   ctx: &RenderContext,
   cfg: &Config,
   template: &str,
 ) -> Result<String, anyhow::Error> {
-  let title = ctx
-    .config
-    .book
-    .title
-    .as_ref()
-    .ok_or(anyhow!("title not found"))?;
-
-  let mut output_template = template.to_owned().replace("MDBOOK_TYPST_PDF_TITLE", title);
-
-  let mut typst_str = String::new();
-
-  for item in ctx.book.iter() {
-    writeln!(typst_str, "{}", convert_book_item(ctx, cfg, item)?)?;
-  }
-
+  let title = ctx.config.book.title.as_deref().unwrap_or("book");
+  let language = book_language(ctx);
+  let template = template
+    .replace("MDBOOK_TYPST_PDF_LANGUAGE", language)
+    .replace("MDBOOK_TYPST_PDF_TITLE", title);
   let placeholder = "/**** MDBOOK_TYPST_PDF_PLACEHOLDER ****/";
-  let target = output_template.find(placeholder).unwrap_or_default() + placeholder.len();
+  let (before, after) = template
+    .split_once(placeholder)
+    .context("missing MDBOOK_TYPST_PDF_PLACEHOLDER in Typst template")?;
+  let mut output = format!("{before}{placeholder}\n");
+  output.push_str(include_str!("assets/heading.typ"));
 
-  output_template.insert_str(target, &typst_str);
-
-  Ok(output_template)
-}
-
-fn convert_book_item(
-  ctx: &RenderContext,
-  cfg: &Config,
-  item: &BookItem,
-) -> Result<String, anyhow::Error> {
-  let mut book_item_str = String::new();
-
-  if let BookItem::Chapter(ref ch) = *item {
-    if cfg.chapter_no_pagebreak {
-      writeln!(book_item_str, "{}", convert_content(ctx, cfg, ch)?)?;
-    } else {
-      writeln!(
-        book_item_str,
-        "{}#pagebreak(weak: true)",
-        convert_content(ctx, cfg, ch)?
-      )?;
+  for chapter in ctx.book.chapters() {
+    writeln!(output, "{}", convert_content(ctx, cfg, chapter)?)?;
+    if !cfg.chapter_no_pagebreak {
+      writeln!(output, "#pagebreak(weak: true)")?;
     }
   }
-
-  Ok(book_item_str)
+  output.push_str(after);
+  Ok(output)
 }
 
 fn convert_content(
@@ -85,41 +73,22 @@ fn convert_content(
   cfg: &Config,
   ch: &Chapter,
 ) -> Result<String, anyhow::Error> {
-  let label_path = ch
-    .source_path
-    .to_owned()
-    .ok_or(anyhow!("source_path not found"))?;
-
+  let label_path = ch.source_path.as_deref().context("source_path not found")?;
   let label = label_path
-    .as_path()
-    .file_name()
+    .file_stem()
     .and_then(|f| f.to_str())
-    .and_then(|f| f.split('.').next())
-    .ok_or(anyhow!("label not found"))?;
-
-  let mut content_str = String::new();
-  let chapter_dir = ch
-    .source_path
-    .as_ref()
-    .and_then(|path| path.parent())
-    .map(|path| {
-      ctx
-        .root
-        .join(
-          ctx
-            .config
-            .book
-            .src
-            .to_str()
-            .expect("book src should be valid utf-8"),
-        )
-        .join(path)
-    });
+    .context("label not found")?;
   let chapter_rel_dir = label_path.parent();
+  let mut content_str = String::new();
+  let mut html = html::Html::new(ctx, cfg.rust_book, label);
+  let mut html_block = String::new();
 
   let mut heading = String::new();
-
-  let mut writen_invisible_heading = false;
+  let mut first_heading = true;
+  let chapter_level = ch.parent_names.len() + 1;
+  // Typst considers even unbookmarked headings when finding the parent of
+  // the next bookmark. Keep them below any chapter that has children.
+  let min_section_level = chapter_level + usize::from(!ch.sub_items.is_empty());
 
   let mut options = Options::ENABLE_SMART_PUNCTUATION
     | Options::ENABLE_STRIKETHROUGH
@@ -149,53 +118,34 @@ fn convert_content(
 
         heading.clear();
 
-        let level_usize: usize = level as usize;
-
-        write!(
-          content_str,
-          "#heading(level: {}, outlined: false, bookmarked: false)[",
-          level_usize,
-        )?;
-      }
-      Event::End(TagEnd::Heading(level)) => {
-        event_stack.pop();
-
-        let level_usize: usize = level as usize;
-
-        writeln!(
-          content_str,
-          "] <{}.html-{}>",
-          label,
-          anchorizer.anchorize(&heading)
-        )?;
-
-        if !writen_invisible_heading {
-          let invisible_heading = if let Some(number) = &ch.number {
-            if cfg.section_number {
-              format!(
-                "#{{\n  show heading: none\n  heading(numbering: none, level: {}, outlined: true, bookmarked: true)[#\"{} {}\"]\n}} <{}.html>",
-                number.len(),
-                number,
-                ch.name,
-                label,
-              )
-            } else {
-              format!(
-                "#{{\n  show heading: none\n  heading(numbering: none, level: {}, outlined: true, bookmarked: true)[{}]\n}} <{}.html>",
-                level_usize, ch.name, label
-              )
-            }
-          } else {
-            format!(
-              "#{{\n  show heading: none\n  heading(numbering: none, level: 1, outlined: true, bookmarked: true)[{}]\n}} <{}.html>",
-              ch.name, label,
-            )
+        let depth = level as usize;
+        if first_heading {
+          let title = match &ch.number {
+            Some(number) if cfg.section_number => format!("{number} {}", ch.name),
+            _ => ch.name.clone(),
           };
-
-          writeln!(content_str, "{}", invisible_heading)?;
-
-          writen_invisible_heading = true;
+          write!(
+            content_str,
+            "#mdbook-heading({chapter_level}, {depth}, title: {title:?}, ["
+          )?;
+        } else {
+          let level = depth.max(min_section_level);
+          write!(content_str, "#mdbook-heading({level}, {depth}, [")?;
         }
+      }
+      Event::End(TagEnd::Heading(_)) => {
+        event_stack.pop();
+        let id = pdf_id(&format!("{label}.html-{}", anchorizer.anchorize(&heading)));
+        write!(content_str, "], {id:?})")?;
+        if first_heading {
+          write!(
+            content_str,
+            " #label({:?})",
+            pdf_id(&format!("{label}.html"))
+          )?;
+          first_heading = false;
+        }
+        writeln!(content_str)?;
       }
       Event::Start(Tag::Emphasis) => write!(content_str, "#emph[")?,
       Event::End(TagEnd::Emphasis) => write!(content_str, "]/**/")?,
@@ -223,33 +173,18 @@ fn convert_content(
       Event::Start(Tag::Paragraph) => (),
       Event::End(TagEnd::Paragraph) => write!(content_str, "\n\n")?,
       Event::Start(Tag::Link { dest_url, .. }) => {
-        if cfg.rust_book {
-          if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
-            write!(content_str, "#link(\"{}\")[", dest_url)?
-          } else if email_regex.is_match(&dest_url) {
-            write!(content_str, "#link(\"mailto:{}\")[", dest_url)?
-          } else if dest_url.starts_with('#') {
-            write!(
-              content_str,
-              "#link(<{}.html{}>)[",
-              label,
-              dest_url.replace('#', "-")
-            )?
-          } else {
-            write!(content_str, "#link(<{}>)[", dest_url.replace('#', "-"))?
-          }
+        if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
+          write!(content_str, "#link({:?})[", dest_url.as_ref())?;
+        } else if email_regex.is_match(&dest_url) {
+          write!(content_str, "#link(\"mailto:{}\")[", dest_url)?;
+        } else if cfg.rust_book {
+          write!(content_str, "#link({})[", rust_book_link(label, &dest_url))?;
         } else {
-          if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
-            write!(content_str, "#link(\"{}\")[", dest_url)?
-          } else if email_regex.is_match(&dest_url) {
-            write!(content_str, "#link(\"mailto:{}\")[", dest_url)?
-          } else {
-            write!(
-              content_str,
-              "#link(\"{}\")[",
-              normalize_relative_link(chapter_rel_dir, &dest_url)
-            )?
-          }
+          write!(
+            content_str,
+            "#link({:?})[",
+            normalize_relative_link(chapter_rel_dir, &dest_url)
+          )?;
         }
       }
       Event::End(TagEnd::Link) => write!(content_str, "]")?,
@@ -274,15 +209,27 @@ fn convert_content(
       }
       Event::End(TagEnd::Table) => writeln!(content_str, ")")?,
       Event::Start(Tag::TableHead) => {
+        writeln!(content_str, "table.header(")?;
         event_stack.push(EventType::TableHead);
       }
       Event::End(TagEnd::TableHead) => {
+        writeln!(content_str, "),")?;
         event_stack.pop();
       }
       Event::Start(Tag::TableRow) => (),
       Event::End(TagEnd::TableRow) => (),
-      Event::Start(Tag::TableCell) => write!(content_str, "[")?,
-      Event::End(TagEnd::TableCell) => writeln!(content_str, "],")?,
+      Event::Start(Tag::TableCell) => {
+        content_str.push('[');
+        if event_stack.last() == Some(&EventType::TableHead) {
+          content_str.push_str("#strong[");
+        }
+      }
+      Event::End(TagEnd::TableCell) => {
+        if event_stack.last() == Some(&EventType::TableHead) {
+          content_str.push(']');
+        }
+        writeln!(content_str, "],")?;
+      }
       Event::Start(Tag::Image { dest_url, .. }) => {
         if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
           event_stack.push(EventType::RemoteImage);
@@ -291,39 +238,14 @@ fn convert_content(
 
         event_stack.push(EventType::Image);
 
-        let src_path = ctx
-          .root
-          .join(
-            ctx
-              .config
-              .book
-              .src
-              .to_str()
-              .ok_or(anyhow!("src not found"))?,
-          )
-          .join(dest_url.to_string());
-        let src_path = if src_path.exists() {
-          src_path
-        } else if let Some(chapter_dir) = &chapter_dir {
-          let chapter_src_path = chapter_dir.join(dest_url.to_string());
-          if chapter_src_path.exists() {
-            chapter_src_path
-          } else {
-            src_path
-          }
-        } else {
-          src_path
-        };
         let output_path = normalize_output_path(chapter_rel_dir, &dest_url);
-        let dest_path = ctx.destination.join(&output_path);
-
-        let dest_dir = dest_path.parent().ok_or(anyhow!("destination not found"))?;
-
-        fs::create_dir_all(dest_dir)?;
-
-        if !dest_path.exists() {
-          fs::copy(src_path, dest_path)?;
-        }
+        let src_path = Path::new(dest_url.as_ref());
+        let source = if ctx.source_dir().join(src_path).exists() {
+          src_path.to_owned()
+        } else {
+          chapter_rel_dir.unwrap_or(Path::new("")).join(src_path)
+        };
+        copy_asset(ctx, &source, &output_path)?;
 
         write!(
           content_str,
@@ -354,6 +276,7 @@ fn convert_content(
         }
       },
       Event::End(TagEnd::CodeBlock) => {
+        let start = content_str.len();
         match event_stack.last() {
           Some(EventType::Admonish(admonish_type, title)) => {
             let (fill, accent) = admonish_colors(admonish_type);
@@ -368,7 +291,11 @@ fn convert_content(
             writeln!(
               content_str,
               "#block(\n  width: 100%,\n  fill: rgb(\"{}\"),\n  inset: 10pt,\n  radius: 4pt,\n  stroke: (left: 3pt + rgb(\"{}\")),\n)[\n  #text(fill: rgb(\"{}\"), weight: \"bold\")[{}]\n\n{}]",
-              fill, accent, accent, title_display, body.trim_end(),
+              fill,
+              accent,
+              accent,
+              title_display,
+              body.trim_end(),
             )?;
 
             event_stack.pop();
@@ -393,27 +320,8 @@ fn convert_content(
                 &"does_not_compile" | &"not_desired_behavior" | &"panics" => {
                   let ferris_src_path = format!("img/ferris/{}.svg", l);
 
-                  let src_path = ctx
-                    .root
-                    .join(
-                      ctx
-                        .config
-                        .book
-                        .src
-                        .to_str()
-                        .ok_or(anyhow!("src not found"))?,
-                    )
-                    .join(&ferris_src_path);
-
-                  let dest_path = ctx.destination.join(&ferris_src_path);
-
-                  let dest_dir = dest_path.parent().ok_or(anyhow!("destination not found"))?;
-
-                  fs::create_dir_all(dest_dir)?;
-
-                  if !dest_path.exists() {
-                    fs::copy(src_path, dest_path)?;
-                  }
+                  let path = Path::new(&ferris_src_path);
+                  copy_asset(ctx, path, path)?;
 
                   ferris_prefix = "#columns(1)[\n".to_string();
                   ferris_suffix = format!(
@@ -432,6 +340,7 @@ fn convert_content(
           _ => writeln!(content_str, "````")?,
         }
 
+        html.remember_block(start..content_str.len());
         event_stack.pop();
       }
       Event::Code(t) => {
@@ -445,74 +354,12 @@ fn convert_content(
           t.replace('\\', r#"\\"#).replace('"', r#"\""#)
         )?;
       }
-      Event::Html(t) | Event::InlineHtml(t) => {
-        match t.trim() {
-          "<sup>" => {
-            write!(content_str, "#super[")?;
-
-            continue;
-          }
-          "</sup>" => {
-            write!(content_str, "]")?;
-
-            continue;
-          }
-          _ => (),
-        }
-
-        let dom = parse_document(RcDom::default(), Default::default())
-          .from_utf8()
-          .read_from(&mut t.as_bytes())?;
-
-        let dom_children = &dom.document.children.borrow();
-
-        if !dom_children.is_empty() && matches!(dom_children[0].data, NodeData::Element { .. }) {
-          let html_children = &dom_children[0].children.borrow();
-
-          if html_children.len() > 1 {
-            let body_children = &html_children[1].children.borrow();
-
-            if !body_children.is_empty()
-              && let NodeData::Element { name, attrs, .. } = &body_children[0].data
-            {
-              match name.local.as_ref() {
-                "img" => {
-                  for attr in attrs.borrow().iter() {
-                    if attr.name.local.as_ref() == "src" {
-                      let attr_src_path = attr.value.to_string();
-
-                      let src_path = ctx
-                        .root
-                        .join(
-                          ctx
-                            .config
-                            .book
-                            .src
-                            .to_str()
-                            .ok_or(anyhow!("src not found"))?,
-                        )
-                        .join(&attr_src_path);
-                      let dest_path = ctx.destination.join(&attr_src_path);
-
-                      let dest_dir = dest_path.parent().ok_or(anyhow!("destination not found"))?;
-
-                      fs::create_dir_all(dest_dir)?;
-
-                      if !dest_path.exists() {
-                        fs::copy(src_path, dest_path)?;
-                      }
-
-                      writeln!(content_str, "#figure(\n  image(\"{}\")\n)", attr_src_path)?
-                    }
-                  }
-                }
-                "span" => (),
-                _ => (),
-              }
-            }
-          }
-        }
+      Event::Html(t) => html_block.push_str(&t),
+      Event::End(TagEnd::HtmlBlock) => {
+        html.render(&mut content_str, &html_block)?;
+        html_block.clear();
       }
+      Event::InlineHtml(t) => html.render(&mut content_str, &t)?,
       Event::InlineMath(t) => {
         if looks_like_non_math(t.trim()) {
           write!(content_str, "\\${}\\$", escape_typst_text(t.trim()))?;
@@ -545,36 +392,8 @@ fn convert_content(
               code_body.push_str(&t)
             }
           }
-          Some(EventType::TableHead) => write!(content_str, "*{}*", t)?,
           Some(EventType::Image) => write!(content_str, "/* {} */", t)?,
-          Some(EventType::RemoteImage) => {
-            let mut transformed_text = String::with_capacity(t.len());
-            for ch in t.chars() {
-              match ch {
-                '#' | '$' | '`' | '*' | '_' | '<' | '>' | '@' => {
-                  transformed_text.push('\\');
-                  transformed_text.push(ch);
-                }
-                _ => transformed_text.push(ch),
-              }
-            }
-
-            write!(content_str, "{}", transformed_text)?
-          }
-          _ => {
-            let mut transformed_text = String::with_capacity(t.len());
-            for ch in t.chars() {
-              match ch {
-                '#' | '$' | '`' | '*' | '_' | '<' | '>' | '@' => {
-                  transformed_text.push('\\');
-                  transformed_text.push(ch);
-                }
-                _ => transformed_text.push(ch),
-              }
-            }
-
-            write!(content_str, "{}", transformed_text)?
-          }
+          _ => content_str.push_str(&escape_typst_text(&t)),
         }
       }
       Event::SoftBreak => writeln!(content_str)?,
@@ -583,6 +402,49 @@ fn convert_content(
   }
 
   Ok(content_str)
+}
+
+fn copy_asset(ctx: &RenderContext, source: &Path, output: &Path) -> anyhow::Result<()> {
+  anyhow::ensure!(
+    output
+      .components()
+      .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+    "invalid asset path {}",
+    output.display()
+  );
+  let dest = ctx.destination.join(output);
+  fs::create_dir_all(dest.parent().context("destination not found")?)?;
+  fs::copy(ctx.source_dir().join(source), &dest)
+    .with_context(|| format!("failed to copy {}", source.display()))?;
+  Ok(())
+}
+
+// Typst writes heading labels into the PDF name tree. PDFium cannot reliably
+// resolve raw UTF-8 names there. Use the same ASCII key for links and targets.
+fn pdf_id(id: &str) -> String {
+  const ESCAPED: &AsciiSet = &CONTROLS.add(b'%');
+  utf8_percent_encode(id, ESCAPED).to_string()
+}
+
+fn rust_book_link(chapter: &str, url: &str) -> String {
+  // The official book lives under doc.rust-lang.org/book/, next to
+  // the standard library, the Reference, and other Rust documentation.
+  if let Some(path) = url.strip_prefix("../") {
+    return format!("\"https://doc.rust-lang.org/{path}\"");
+  }
+  let (file, fragment) = url.split_once('#').unwrap_or((url, ""));
+  let mut id = if file.is_empty() {
+    format!("{chapter}.html")
+  } else if let Some(stem) = file.strip_suffix(".md") {
+    format!("{stem}.html")
+  } else {
+    file.to_owned()
+  };
+  if !fragment.is_empty() {
+    id.push('-');
+    id.push_str(&percent_decode_str(fragment).decode_utf8_lossy());
+  }
+  format!("label({:?})", pdf_id(&id))
 }
 
 fn fence_for(body: &str) -> String {
@@ -660,9 +522,7 @@ fn capitalize(s: &str) -> String {
 fn markdown_to_typst(markdown: &str) -> String {
   let parser = Parser::new_ext(
     markdown,
-    Options::ENABLE_SMART_PUNCTUATION
-      | Options::ENABLE_STRIKETHROUGH
-      | Options::ENABLE_TABLES,
+    Options::ENABLE_SMART_PUNCTUATION | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
   );
 
   let mut output = String::new();
@@ -798,6 +658,18 @@ fn normalize_join(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn non_ascii_heading_links_use_the_same_pdf_name_as_the_target() {
+    let id = pdf_id("ch01.html-安装");
+    assert_eq!(id, "ch01.html-%E5%AE%89%E8%A3%85");
+    assert_eq!(rust_book_link("ch01", "#安装"), format!("label({id:?})"));
+    assert_eq!(
+      rust_book_link("ch02", "ch01.md#%E5%AE%89%E8%A3%85"),
+      format!("label({id:?})")
+    );
+    assert_ne!(pdf_id(&id), id);
+  }
 
   #[test]
   fn strips_hidden_rust_book_lines() {

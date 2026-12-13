@@ -1,27 +1,15 @@
-mod args;
 mod convert;
 mod export;
-mod terminal;
 mod world;
 
-use codespan_reporting::term::{self, termcolor};
+use std::{fs, io};
+
+use anyhow::{Context, Result};
 use mdbook_renderer::RenderContext;
-use mdbook_renderer::config::Config as MdConfig;
-use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{self, IsTerminal, Write};
-use std::path::Path;
-use std::path::PathBuf;
-use tempfile::NamedTempFile;
-use termcolor::{ColorChoice, WriteColor};
+use serde::Deserialize;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::args::{
-  CompileArgs, CompileCommand, DepsFormat, DiagnosticFormat, FontArgs, Input, Output, OutputFormat,
-  PackageArgs, ProcessArgs, WorldArgs,
-};
-
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Config {
   pub pdf: bool,
@@ -32,7 +20,7 @@ pub struct Config {
   pub enable_math: bool,
 }
 
-fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<()> {
   tracing_subscriber::registry()
     .with(
       tracing_subscriber::EnvFilter::try_from_default_env()
@@ -41,115 +29,241 @@ fn main() -> Result<(), anyhow::Error> {
     .with(tracing_subscriber::fmt::layer())
     .init();
 
-  let mut stdin = io::stdin();
+  let ctx = RenderContext::from_json(io::stdin().lock())?;
+  render(&ctx)
+}
 
-  let ctx = RenderContext::from_json(&mut stdin)?;
-
+fn render(ctx: &RenderContext) -> Result<()> {
   let cfg: Config = ctx.config.get("output.typst-pdf")?.unwrap_or_default();
-
-  let template_str = if let Some(custom_template) = &cfg.custom_template {
-    let mut custom_template_path = ctx.root.clone();
-    custom_template_path.push(custom_template);
-    std::fs::read_to_string(custom_template_path)?
+  let template = if let Some(custom_template) = &cfg.custom_template {
+    let path = ctx.root.join(custom_template);
+    fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?
   } else {
-    include_str!("assets/template.typ").to_string()
+    include_str!("assets/template.typ").to_owned()
   };
 
-  let typst_str = convert::convert_typst(&ctx, &cfg, &template_str)?;
-
-  let typst_filename = output_filename(&ctx.destination, &ctx.config, "typ");
+  let typst = convert::convert_typst(ctx, &cfg, &template)?;
+  let title = ctx.config.book.title.as_deref().unwrap_or("book");
+  let input = ctx.destination.join(title).with_extension("typ");
+  fs::create_dir_all(&ctx.destination)?;
+  fs::write(&input, typst).with_context(|| format!("failed to write {}", input.display()))?;
 
   if cfg.pdf {
-    let mut tmpfile = NamedTempFile::new()?;
-    tmpfile.write_all(typst_str.as_bytes())?;
-    tmpfile.flush()?;
-
-    write_file(&typst_str, &typst_filename);
-
-    let args = CompileArgs {
-      input: Input::Path(typst_filename),
-      output: Some(Output::Path(output_filename(
-        &ctx.destination,
-        &ctx.config,
-        "pdf",
-      ))),
-      format: Some(OutputFormat::Pdf),
-      world: WorldArgs {
-        inputs: vec![],
-        root: None,
-        font: FontArgs {
-          font_paths: vec![],
-          ignore_system_fonts: false,
-        },
-        package: PackageArgs {
-          package_path: None,
-          package_cache_path: None,
-        },
-        creation_timestamp: None,
-      },
-      pages: None,
-      pdf_standard: vec![],
-      no_pdf_tags: false,
-      ppi: 0.0,
-      make_deps: None,
-      deps: None,
-      deps_format: DepsFormat::Json,
-      process: ProcessArgs {
-        jobs: None,
-        features: vec![],
-        diagnostic_format: DiagnosticFormat::Human,
-      },
-      open: None,
-      timings: None,
-    };
-
-    let res = crate::export::export_pdf(&CompileCommand { args });
-
-    if let Err(msg) = res {
-      print_error(&msg).expect("failed to print error");
-
-      return Err(anyhow::anyhow!(msg));
-    }
+    export::export_pdf(&input)?;
   }
 
   Ok(())
 }
 
-fn color_stream() -> termcolor::StandardStream {
-  termcolor::StandardStream::stderr(if std::io::stderr().is_terminal() {
-    ColorChoice::Auto
-  } else {
-    ColorChoice::Never
-  })
-}
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use mdbook_renderer::book::{Book, BookItem, Chapter, SectionNumber};
+  use mdbook_renderer::config::Config as MdConfig;
+  use std::path::Path;
 
-fn print_error(msg: &str) -> io::Result<()> {
-  let mut w = color_stream();
-  let styles = term::Styles::default();
-
-  w.set_color(&styles.header_error)?;
-  write!(w, "error")?;
-
-  w.reset()?;
-  writeln!(w, ": {msg}.")
-}
-
-fn write_file(data: &str, filename: &PathBuf) {
-  let display = filename.display();
-
-  let mut file = match File::create(filename) {
-    Err(why) => panic!("Couldn't create {}: {}", display, why),
-    Ok(file) => file,
-  };
-
-  if let Err(why) = file.write_all(data.as_bytes()) {
-    panic!("Couldn't write to {}: {}", display, why)
+  fn context(root: &Path, markdown: &str) -> RenderContext {
+    let mut config = MdConfig::default();
+    config.book.title = Some("测试".into());
+    config.set("output.typst-pdf.rust-book", true).unwrap();
+    let mut book = Book::new();
+    book.push_item(Chapter::new(
+      "Example",
+      markdown.into(),
+      "example.md",
+      vec![],
+    ));
+    RenderContext::new(root, book, config, root.join("out"))
   }
-}
 
-fn output_filename(dest: &Path, config: &MdConfig, extension: &str) -> PathBuf {
-  match config.book.title {
-    Some(ref title) => dest.join(title).with_extension(extension),
-    None => dest.join("book").with_extension(extension),
+  #[test]
+  fn writes_typst_without_requesting_pdf() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ctx = context(dir.path(), "# Example\n\nText");
+    ctx.config.book.language = Some("zh-CN".into());
+    render(&ctx)?;
+    let source = fs::read_to_string(ctx.destination.join("测试.typ"))?;
+    assert!(source.contains("Text"));
+    assert!(source.contains(r#"lang: "zh""#));
+    assert!(!ctx.destination.join("测试.pdf").exists());
+    Ok(())
+  }
+
+  #[test]
+  fn reports_missing_template_placeholder() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = context(dir.path(), "# Heading");
+    let error = convert::convert_typst(&ctx, &Config::default(), "short").unwrap_err();
+    assert!(error.to_string().contains("MDBOOK_TYPST_PDF_PLACEHOLDER"));
+    Ok(())
+  }
+
+  #[test]
+  fn chapter_bookmarks_share_the_visible_heading_and_its_fragment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ctx = context(dir.path(), "# Parent\n\n# Interlude\n");
+    let BookItem::Chapter(parent) = &mut ctx.book.items[0] else {
+      unreachable!();
+    };
+    parent.number = Some(SectionNumber::new([1]));
+    let mut child = Chapter::new(
+      r#"Summary "one" #1"#,
+      "### Visible `code`\n\n[Chapter](child.md) and [heading](#visible-code)".into(),
+      "child.md",
+      vec!["Example".into()],
+    );
+    child.number = Some(SectionNumber::new([1, 1]));
+    parent.sub_items.push(child.into());
+    ctx.config.set("output.typst-pdf.pdf", true)?;
+    ctx
+      .config
+      .set("output.typst-pdf.chapter-no-pagebreak", true)?;
+    ctx
+      .config
+      .set("output.typst-pdf.custom-template", "test.typ")?;
+
+    for numbered in [false, true] {
+      ctx
+        .config
+        .set("output.typst-pdf.section-number", numbered)?;
+      let prefix = if numbered { "1.1. " } else { "" };
+      let template = r#"
+#show heading: it => block[Custom #it.body]
+#show raw: it => [#metadata(it.text) <visible-code>#it]
+/**** MDBOOK_TYPST_PDF_PLACEHOLDER ****/
+#context {
+  let hs = query(heading)
+  assert.eq(hs.map(h => h.level), (1, 2, 2))
+  assert.eq(hs.map(h => h.depth), (1, 1, 3))
+  assert.eq(hs.map(h => h.bookmarked), (true, false, true))
+  assert.eq(hs.map(h => h.outlined), (true, false, true))
+  let child = hs.last()
+  assert.eq(child.body.text, "PREFIXSummary \"one\" #1")
+  assert.eq(query(<visible-code>).map(m => m.value), ("code",))
+  assert.eq(child.label, <child.html-visible-code>)
+  assert.eq(child.location().position(), locate(<child.html>).position())
+}
+"#;
+      fs::write(
+        dir.path().join("test.typ"),
+        template.replace("PREFIX", prefix),
+      )?;
+      render(&ctx)?;
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn preserves_translated_listings_and_ferris_legend() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = context(
+      dir.path(),
+      r#"<span class="filename">文件名：src/main.rs</span>
+
+```rust
+fn main() {}
+```
+
+<span class="caption">示例 1-1：调用 `main`</span>
+
+| Ferris | 含义 |
+| --- | --- |
+| <img class="ferris-explain" alt="问号" src="icon.svg" /> | 无法编译 |
+"#,
+    );
+    fs::create_dir_all(ctx.source_dir())?;
+    fs::write(ctx.source_dir().join("icon.svg"), "<svg/>")?;
+    render(&ctx)?;
+    let source = fs::read_to_string(ctx.destination.join("测试.typ"))?;
+    assert!(source.contains("[文件名：src/main.rs]"));
+    assert!(source.contains("#block(width: 100%, sticky: true)[\n```rust"));
+    assert!(source.contains(r#"[示例 1-1：调用 #raw("main")/**/]"#));
+    assert!(source.contains("table.header("));
+    assert!(source.contains(r#"image("icon.svg", width: 75pt, alt: "问号")"#));
+    Ok(())
+  }
+
+  #[test]
+  fn localizes_rust_book_listings_from_language() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ctx = context(
+      dir.path(),
+      r#"<Listing number="16-7" caption='发送 `"hi"`' file-name="src/main.rs">
+
+```rust
+fn main() {}
+```
+
+</Listing>"#,
+    );
+    ctx.config.book.language = Some("zh-CN".into());
+    render(&ctx)?;
+    let typ = fs::read_to_string(ctx.destination.join("测试.typ"))?;
+    assert!(typ.contains("文件名：src/main.rs"));
+    assert!(typ.contains("示例 16-7：发送 #raw("));
+    assert!(!typ.contains("Listing "));
+    Ok(())
+  }
+
+  #[test]
+  fn compiles_rust_book_with_local_assets_and_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ctx = context(
+      dir.path(),
+      r#"# Example
+
+<a id="old-name"></a>
+
+## New name
+
+[Old](example.md#old-name) and [std](../std/index.html#modules)
+
+<Listing number="1-1" file-name="src/main.rs" caption="Print `Hello`">
+
+```rust
+# fn hidden() {}
+fn main() {}
+```
+
+</Listing>
+
+<figure>
+
+<img src="img/test.svg" style="width: 50%;" />
+
+<figcaption>图 1-1：`Box` 和 <code>Vec&lt;T&gt;</code></figcaption>
+
+</figure>
+
+<pre><code>match <em>VALUE</em> {
+    <em>PATTERN</em> =&gt; <em>RESULT</em>
+}</code></pre>
+"#,
+    );
+    fs::create_dir_all(ctx.source_dir().join("img"))?;
+    fs::write(
+      ctx.source_dir().join("img/test.svg"),
+      r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+    )?;
+    fs::write(
+      dir.path().join("custom.typ"),
+      "#set text(font: \"Libertinus Serif\")\n/**** MDBOOK_TYPST_PDF_PLACEHOLDER ****/",
+    )?;
+    ctx
+      .config
+      .set("output.typst-pdf.custom-template", "custom.typ")?;
+    ctx.config.set("output.typst-pdf.pdf", true)?;
+    render(&ctx)?;
+    let typ = fs::read_to_string(ctx.destination.join("测试.typ"))?;
+    assert!(typ.contains("Filename: src/main.rs"));
+    assert!(typ.contains(r#"Listing 1-1: Print #raw("Hello")"#));
+    assert!(typ.contains(r#"#link("https://doc.rust-lang.org/std/index.html#modules")"#));
+    assert!(typ.contains(r#"#link(label("example.html-old-name"))"#));
+    assert!(!typ.contains("hidden()"));
+    assert!(typ.contains(r#"image("img/test.svg", width: 50%)"#));
+    assert!(typ.contains(r#"图 1-1：#raw("Box")/**/ 和 #raw("Vec<T>")"#));
+    assert!(typ.contains("match VALUE {\n    PATTERN => RESULT\n}"));
+    assert!(fs::read(ctx.destination.join("测试.pdf"))?.starts_with(b"%PDF-"));
+    Ok(())
   }
 }

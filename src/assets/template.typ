@@ -1,16 +1,22 @@
+#let body-size = 11pt
 #set text(
-  lang: "zh",
+  size: body-size,
+  lang: "MDBOOK_TYPST_PDF_LANGUAGE",
   font: (
     "Noto Sans",
     "Noto Sans SC",
-    "Noto Sans KR",
+    "Noto Sans CJK KR",
     "Noto Sans Thai",
     "Noto Sans Arabic",
     "Noto Sans Hebrew",
     "Noto Sans Devanagari",
-    "Noto Emoji",
+    "Noto Color Emoji",
   ),
 )
+
+// Keep spacing tied to the Markdown depth when the bookmark level differs.
+#show heading: set block(above: 1.44 * body-size, below: 0.75 * body-size)
+#show heading.where(depth: 1): set block(above: 1.8 * body-size)
 
 #show link: underline
 
